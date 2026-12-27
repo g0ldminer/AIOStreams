@@ -111,13 +111,13 @@ export class EasynewsSearchPreset extends BuiltinAddonPreset {
         id: 'apiVersion',
         name: 'Easynews API Version',
         description:
-          'Which Easynews search API to use. Both return the same results, the same rich metadata (audio/subtitle languages, resolution, codecs), and both support direct Easynews playback. V3 returns a fixed 100 results per page but Easynews does not rate limit it, so pages are fetched in parallel. V2 returns up to 250 results per page, but Easynews only serves two of its requests at a time, making paginated searches much slower. If unsure, leave this as V3.',
+          'Which Easynews search API to use. Both return the same results, the same rich metadata (audio/subtitle languages, resolution, codecs), and both support direct Easynews playback. V2 returns up to 250 results per page and is fenced to two concurrent searches per account. V3 returns a fixed 100 results per page without that limit. The fork defaults to V2 so paginated searches cover more results with fewer requests.',
         type: 'select',
-        default: '3.0',
+        default: '2.0',
         showInSimpleMode: false,
         options: [
-          { label: 'V3 (recommended)', value: '3.0' },
-          { label: 'V2 (legacy)', value: '2.0' },
+          { label: 'V2 (250 results/page, recommended)', value: '2.0' },
+          { label: 'V3 (100 results/page)', value: '3.0' },
         ],
       },
       {
@@ -268,7 +268,7 @@ export class EasynewsSearchPreset extends BuiltinAddonPreset {
       ...this.getBaseConfig(userData, services),
       authentication: easynewsCreds,
       paginate: options.paginate ?? false,
-      apiVersion: options.apiVersion ?? '3.0',
+      apiVersion: options.apiVersion ?? '2.0',
       aiostreamsAuth: options.aiostreamsAuth || undefined,
     };
 

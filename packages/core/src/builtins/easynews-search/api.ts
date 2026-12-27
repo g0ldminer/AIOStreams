@@ -12,6 +12,7 @@ import {
   formatZodError,
   makeRequest,
   DistributedLock,
+  parseTime,
 } from '../../utils/index.js';
 import { config as appConfig } from '../../config/index.js';
 import { searchWithBackgroundRefresh } from '../utils/general.js';
@@ -226,6 +227,44 @@ const EMPTY_RESPONSE_RETRIES = 1;
 const EMPTY_RESPONSE_RETRY_DELAY = 500;
 
 /**
+ * Retries for HTTP 429 / rate-limited responses. Retries stay bounded and fail
+ * fast when Easynews asks for a long cooldown, so the addon timeout is not
+ * spent waiting on a request that cannot recover in time.
+ */
+const MAX_RATE_LIMIT_ATTEMPTS = 3;
+const RETRY_FALLBACK_MS = 5000;
+const MAX_RETRY_DELAY_MS = 8000;
+
+function isRateLimitError(error: unknown): error is Error {
+  if (error instanceof EasynewsApiError && error.status === 429) {
+    return true;
+  }
+  if (!(error instanceof Error)) {
+    return false;
+  }
+  return (
+    error.name === 'RateLimitedError' ||
+    /HTTP 429|Too Many Requests|retry after/i.test(error.message)
+  );
+}
+
+function retryDelayMs(error: unknown): number {
+  const message = error instanceof Error ? error.message : String(error);
+  const match = message.match(/retry after\s+((?:\d+\s*[wdhms]\s*)+)/i);
+  if (match) {
+    try {
+      const delay = parseTime(match[1]);
+      if (delay > 0) return Math.max(500, delay + 1000);
+    } catch {
+      // fall through to the default retry delay
+    }
+  }
+  return RETRY_FALLBACK_MS;
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
  * Easynews API client
  */
 export class EasynewsApi {
@@ -241,7 +280,7 @@ export class EasynewsApi {
   constructor(
     username: string,
     password: string,
-    private readonly apiVersion: EasynewsApiVersion = '3.0'
+    private readonly apiVersion: EasynewsApiVersion = '2.0'
   ) {
     // HTTP Basic Auth header
     this.auth = Buffer.from(`${username}:${password}`).toString('base64');
@@ -302,12 +341,14 @@ export class EasynewsApi {
       ...options,
       apiVersion: this.apiVersion,
     });
+    const cacheTTL = appConfig.builtins.easynews.searchCacheTtl;
 
     return searchWithBackgroundRefresh({
       searchCache: this.searchCache,
       searchCacheKey: cacheKey,
       bgCacheKey: `easynews:${cacheKey}`,
-      cacheTTL: appConfig.builtins.easynews.searchCacheTtl,
+      cacheTTL,
+      emptyResultTTL: cacheTTL,
       fetchFn: () => this.performSearchWithPagination(options),
       isEmptyResult: (result) => result.results.length === 0,
       logger,
@@ -364,39 +405,39 @@ export class EasynewsApi {
       (_, i) => i + 2
     );
 
-    const pagePromises = remainingPages.map((page) =>
-      this.performSearch({ ...options, page, perPage })
+    // Fail the whole search if any page fails, so an incomplete multi-page
+    // result is never returned or cached.
+    const pageResults = await Promise.all(
+      remainingPages.map(async (page) => {
+        try {
+          return await this.performSearch({ ...options, page, perPage });
+        } catch (error) {
+          logger.warn(`Failed to fetch page`, {
+            page,
+            reason: error,
+          });
+          throw error;
+        }
+      })
     );
-
-    const settledResults = await Promise.allSettled(pagePromises);
 
     // Combine all results and deduplicate
     const allItems = [...firstPage.items];
     const seenHashes = new Set(firstPage.items.map((item) => item.hash));
 
-    for (const [index, result] of settledResults.entries()) {
-      if (result.status === 'fulfilled') {
-        for (const item of result.value.items) {
-          if (!seenHashes.has(item.hash)) {
-            seenHashes.add(item.hash);
-            allItems.push(item);
-          }
+    for (const result of pageResults) {
+      for (const item of result.items) {
+        if (!seenHashes.has(item.hash)) {
+          seenHashes.add(item.hash);
+          allItems.push(item);
         }
-      } else {
-        logger.warn(`Failed to fetch page`, {
-          page: remainingPages[index] + 1,
-          reason: result.reason,
-        });
       }
     }
-
-    const successfulPages =
-      1 + settledResults.filter((r) => r.status === 'fulfilled').length;
 
     logger.info('Completed paginated search', {
       totalResults: allItems.length,
       pagesSearched: pagesToFetch,
-      successfulPages,
+      successfulPages: pagesToFetch,
     });
 
     this.logSkipReasons();
@@ -469,22 +510,37 @@ export class EasynewsApi {
   ): Promise<ParsedSearchResponse> {
     logger.debug(`Searching Easynews page ${page} for: ${query}`);
 
+    let emptyAttempts = 0;
     for (let attempt = 1; ; attempt++) {
-      const result = await this._searchOnce(url);
-      if (result) {
-        return result;
+      try {
+        const result = await this._searchOnce(url);
+        if (result) {
+          return result;
+        }
+        if (emptyAttempts >= EMPTY_RESPONSE_RETRIES) {
+          throw new EasynewsApiError('Easynews returned an empty response');
+        }
+        emptyAttempts++;
+        logger.warn('Easynews returned an empty response, retrying', {
+          query,
+          page,
+          attempt,
+        });
+        await sleep(EMPTY_RESPONSE_RETRY_DELAY);
+      } catch (error) {
+        if (!isRateLimitError(error) || attempt >= MAX_RATE_LIMIT_ATTEMPTS) {
+          throw error;
+        }
+        const delay = retryDelayMs(error);
+        if (delay > MAX_RETRY_DELAY_MS) {
+          throw error;
+        }
+        logger.warn(
+          { attempt, delayMs: delay, query, page },
+          'Easynews rate limited; retrying request'
+        );
+        await sleep(delay);
       }
-      if (attempt > EMPTY_RESPONSE_RETRIES) {
-        throw new EasynewsApiError('Easynews returned an empty response');
-      }
-      logger.warn('Easynews returned an empty response, retrying', {
-        query,
-        page,
-        attempt,
-      });
-      await new Promise((resolve) =>
-        setTimeout(resolve, EMPTY_RESPONSE_RETRY_DELAY)
-      );
     }
   }
 
@@ -669,16 +725,12 @@ export class EasynewsApi {
           : null;
       // ts/timestamp is unix timestamp, "5" is formatted date string
       postedRaw = (obj['ts'] ?? obj['timestamp'] ?? obj['5'] ?? null) as
-        | string
-        | number
-        | null;
+        string | number | null;
       sig = obj['sig'] ? String(obj['sig']) : null;
       displayFn = obj['fn'] ? String(obj['fn']) : null;
       // runtime is in seconds, "14" is formatted string (e.g., "2h:22m:54s")
       durationRaw = (obj['runtime'] ?? obj['14'] ?? null) as
-        | number
-        | string
-        | null;
+        number | string | null;
       const firstNonEmpty = (...vals: unknown[]): string[] => {
         for (const v of vals) {
           const arr = toLangArray(v);

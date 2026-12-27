@@ -51,7 +51,7 @@ function easynewsEncode(vcodec?: string): string | undefined {
 export const EasynewsSearchAddonConfigSchema = BaseDebridConfigSchema.extend({
   authentication: z.string(),
   paginate: z.boolean().default(false),
-  apiVersion: z.enum(['2.0', '3.0']).default('3.0'),
+  apiVersion: z.enum(['2.0', '3.0']).default('2.0'),
   aiostreamsAuth: z.string().optional(), // Optional AIOStreams auth for rate limit bypass
 });
 
