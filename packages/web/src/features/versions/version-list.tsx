@@ -35,9 +35,11 @@ import { directUrl } from '@/lib/playback/stream';
 import {
   downloadable,
   useAddDownloads,
+  useCheckRelease,
   useMayDownload,
   useReplaceVersion,
   type Download,
+  type ReleaseCheckFailure,
 } from '@/lib/downloads';
 import {
   isNotice,
@@ -47,7 +49,7 @@ import {
 import { usePlay } from '@/features/player/use-play';
 import { currentHost } from '@/lib/hosts';
 import { focusOn, keyboardFocus, tab } from '@/lib/input';
-import { clock } from '@/lib/format';
+import { clock, itemSubtitle } from '@/lib/format';
 import { cn } from '@aiostreams/ui/core/styling';
 import { backdropUrl, landscapeUrl } from '@/lib/artwork/urls';
 import { openLink } from '@/lib/links';
@@ -113,6 +115,7 @@ export function Versions({
   const queryClient = useQueryClient();
   const infoOptions = usePlaybackInfoOptions();
   const addDownloads = useAddDownloads();
+  const checkRelease = useCheckRelease();
   const mayDownload = useMayDownload();
   const replaceVersion = useReplaceVersion();
   const download = request.download;
@@ -120,6 +123,20 @@ export function Versions({
   const [filter, setFilter] = React.useState('');
   const quickFilters = useQuickFilters();
   const [quickName, setQuickName] = React.useState<string | null>(null);
+  const [releaseCheck, setReleaseCheck] = React.useState<
+    | { phase: 'checking'; source: SourceInfo; done: number; total: number }
+    | { phase: 'blocked'; source: SourceInfo; result: ReleaseCheckFailure }
+    | null
+  >(null);
+  const checking = releaseCheck?.phase === 'checking';
+  const checkingRef = React.useRef(false);
+  const alive = React.useRef(true);
+  React.useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
   const badges = useBadges();
   const sources = React.useMemo(
     () =>
@@ -221,9 +238,60 @@ export function Versions({
 
   const start = (source: SourceInfo) => {
     if (download) {
-      onDone();
-      if (download.replace) replaceVersion(download.replace, source);
-      else void addDownloads(download.items, source);
+      if (download.replace) {
+        onDone();
+        replaceVersion(download.replace, source);
+        return;
+      }
+      if (download.items.length === 1) {
+        onDone();
+        void addDownloads(download.items, source);
+        return;
+      }
+      if (checkingRef.current) return;
+      checkingRef.current = true;
+      const items = download.items;
+      const total = items.length;
+      setReleaseCheck({ phase: 'checking', source, done: 0, total });
+      void (async () => {
+        try {
+          const result = await checkRelease(
+            items,
+            source.aiostreams?.bingeGroup,
+            (progress) => {
+              if (!alive.current) return;
+              setReleaseCheck({
+                phase: 'checking',
+                source,
+                done: progress.done,
+                total: progress.total,
+              });
+            }
+          );
+          if (!alive.current) return;
+          if (result.ok) {
+            setReleaseCheck(null);
+            onDone();
+            void addDownloads(items, source, result.picks);
+          } else {
+            setReleaseCheck({ phase: 'blocked', source, result });
+          }
+        } catch (error) {
+          if (alive.current)
+            setReleaseCheck({
+              phase: 'blocked',
+              source,
+              result: {
+                ok: false,
+                reason: 'failed',
+                item: items[0],
+                message: error instanceof Error ? error.message : String(error),
+              },
+            });
+        } finally {
+          checkingRef.current = false;
+        }
+      })();
       return;
     }
     // The player's cached answer may predate this list and lack the version.
@@ -255,7 +323,6 @@ export function Versions({
         other: 'Filter # versions',
       })
     : t`Finding versions`;
-  const others = download ? download.items.length - 1 : 0;
   const phoneLandscape = useMediaQuery(
     '(max-height: 500px) and (pointer: coarse)'
   );
@@ -284,14 +351,72 @@ export function Versions({
   const downloadHint = download && (
     <p data-ui="versions-download-hint" className="text-sm text-gray-300">
       {download.items.length > 1
-        ? plural(others, {
-            one: 'Pick the version to download. The other episode gets the same release where it has it.',
-            other:
-              'Pick the version to download. The other # episodes get the same release where they have it.',
-          })
+        ? t`Pick the version to download. Every episode must have the same release.`
         : t`Pick the version to download.`}
     </p>
   );
+  let releaseCheckNotice: React.ReactNode = null;
+  if (releaseCheck?.phase === 'checking') {
+    const total = releaseCheck.total;
+    const current = Math.min(releaseCheck.done + 1, total);
+    releaseCheckNotice = (
+      <div
+        data-ui="versions-check"
+        data-state="checking"
+        role="status"
+        aria-live="polite"
+        className="rounded-xl border border-sky-500/20 bg-sky-950/20 p-3 text-sm text-sky-200"
+      >
+        <Trans>
+          Checking episode {current} of {total}…
+        </Trans>
+      </div>
+    );
+  } else if (releaseCheck) {
+    const { result } = releaseCheck;
+    releaseCheckNotice = (
+      <div
+        data-ui="versions-check"
+        data-state={result.reason}
+        role="alert"
+        className="space-y-2 rounded-xl border border-red-500/20 bg-red-950/20 p-3 text-sm text-red-200"
+      >
+        {result.reason === 'missing' ? (
+          <>
+            <p className="font-medium">
+              <Trans>
+                Nothing was queued: this release is missing for some episodes.
+              </Trans>
+            </p>
+            <ul
+              data-ui="versions-missing"
+              className="list-disc space-y-1 ps-5 [overflow-wrap:anywhere]"
+            >
+              {result.missing.map((missing) => (
+                <li key={missing.Id}>{itemSubtitle(missing)}</li>
+              ))}
+            </ul>
+          </>
+        ) : result.reason === 'no-release-key' ? (
+          <p>
+            <Trans>
+              Nothing was queued: this release can&apos;t be matched across
+              episodes. Pick another release.
+            </Trans>
+          </p>
+        ) : (
+          <>
+            <p className="font-medium">
+              <Trans>Nothing was queued: could not check this episode.</Trans>
+            </p>
+            <p>
+              {itemSubtitle(result.item)}: {result.message}
+            </p>
+          </>
+        )}
+      </div>
+    );
+  }
   const quickRow = !!quick.length && !!sources.length && (
     <PillRow
       data-ui="versions-quick"
@@ -399,6 +524,7 @@ export function Versions({
           </div>
           {quickRow}
           {downloadHint}
+          {releaseCheckNotice}
           {resumeToggle}
         </div>
       ) : (
@@ -430,6 +556,7 @@ export function Versions({
             {searchAgain}
           </div>
           {downloadHint}
+          {releaseCheckNotice}
           {resumeToggle}
           {filtering && (
             <TextInput
@@ -541,8 +668,12 @@ export function Versions({
                 data-ui="version-play"
                 // Inside the card's border, where an outline would ring it twice.
                 data-focus="own"
+                disabled={checking}
                 onClick={() => start(source)}
-                className="flex min-w-0 flex-1 items-start gap-3 rounded-xl p-3 text-start focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[--ring]"
+                className={cn(
+                  'flex min-w-0 flex-1 items-start gap-3 rounded-xl p-3 text-start focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[--ring]',
+                  checking && 'cursor-wait opacity-60'
+                )}
               >
                 <span
                   data-ui="version-play-icon"

@@ -19,6 +19,12 @@ import type {
 import { useLatest } from '@/hooks/use-latest';
 import { hostJob, versionDetails } from './files';
 import {
+  checkReleaseForEpisodes,
+  selectBackgroundSource,
+  type ReleaseCheckProgress,
+  type ReleaseCheckResult,
+} from './consistency';
+import {
   addDownloads,
   allDownloads,
   deleteDownloads,
@@ -31,6 +37,11 @@ import {
 import type { Download, DownloadsHost, HostEvent } from './types';
 
 export type { Download, DownloadState, DownloadsHost } from './types';
+export type {
+  ReleaseCheckFailure,
+  ReleaseCheckProgress,
+  ReleaseCheckResult,
+} from './consistency';
 export { useDownloadFolder, useDownloadList, useDownloadSpeeds } from './store';
 
 /** States the host owns once it has the files. */
@@ -107,6 +118,9 @@ const DOWNLOAD_PROFILE = {
   ],
 };
 
+/** The server's default window for version searches, where it doesn't say how long to wait. */
+const RATE_LIMITED_MS = 15_000;
+
 /** Asked for by name: the server adds addon subtitles to the named version only. */
 async function forDownload(
   client: JellyfinClient,
@@ -177,12 +191,17 @@ function release(download: Download, group: string | null) {
 /**
  * Adds downloads for items not already saved or on the way. `version` is the
  * first item's pick, whose binge group the rest follow; without one, each
- * takes the first version, then the first item's group.
+ * takes the first version, then the first item's group. When `verified` is
+ * given, every item is placed with its already checked matching source.
  */
 export function useAddDownloads() {
   const { client, user } = useSession();
   return React.useCallback(
-    async (items: BaseItemDto[], version?: SourceInfo) => {
+    async (
+      items: BaseItemDto[],
+      version?: SourceInfo,
+      verified?: Map<string, SourceInfo>
+    ) => {
       const taken = new Set(
         allDownloads()
           .filter((d) => d.base === client.base && d.userId === user.Id)
@@ -218,8 +237,58 @@ export function useAddDownloads() {
           other: '# downloads added',
         })
       );
-      if (version) await place(client, added[0], version);
+      if (!version) return;
+      if (verified) {
+        for (const download of added) {
+          const pick = verified.get(download.item.Id!);
+          if (!pick) {
+            updateDownloads([
+              {
+                id: download.id,
+                patch: { state: 'needs-version' },
+              },
+            ]);
+            continue;
+          }
+          await place(client, download, pick);
+        }
+        return;
+      }
+      await place(client, added[0], version);
     },
+    [client, user.Id]
+  );
+}
+
+/** Checks every episode for a chosen release before a whole-show batch is queued. */
+export function useCheckRelease() {
+  const { client, user } = useSession();
+  return React.useCallback(
+    (
+      items: BaseItemDto[],
+      group: string | null | undefined,
+      onProgress?: (progress: ReleaseCheckProgress) => void
+    ): Promise<ReleaseCheckResult> =>
+      checkReleaseForEpisodes({
+        episodes: items,
+        group,
+        isUsable: downloadable,
+        concurrency: 2,
+        onProgress,
+        loadSources: async (item) => {
+          const info = await requestPlaybackInfo(client, user.Id!, item.Id!, {
+            profile: DOWNLOAD_PROFILE,
+            support: downloadSupport(),
+            purpose: 'download',
+            addonSubtitles: false,
+          });
+          return playableSources(info);
+        },
+        retryDelayMs: (error) =>
+          error instanceof JellyfinError && error.status === 429
+            ? (error.retryAfterMs ?? RATE_LIMITED_MS)
+            : undefined,
+      }),
     [client, user.Id]
   );
 }
@@ -389,9 +458,6 @@ function onHostEvent(event: HostEvent, readded: Set<string>, paused: boolean) {
   }
 }
 
-/** The server's default window for version searches, where it doesn't say how long to wait. */
-const RATE_LIMITED_MS = 15_000;
-
 /**
  * Keeps the page's downloads and the app's in step, and finds versions for
  * this server's downloads, a few at a time; `paused`, it starts none.
@@ -456,10 +522,7 @@ export function useDownloadRunner(paused: boolean): void {
         }
       );
       const sources = playableSources(info);
-      const pick =
-        (download.group
-          ? sources.find((s) => s.aiostreams?.bingeGroup === download.group)
-          : undefined) ?? sources[0];
+      const pick = selectBackgroundSource(download, sources);
       if (!pick) {
         updateDownloads([
           { id: download.id, patch: { state: 'needs-version' } },
