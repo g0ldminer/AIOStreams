@@ -81,6 +81,29 @@ export interface SearchMetadata extends TitleMetadata {
   titleConflicts?: TitleConflict[];
 }
 
+function queryDedupeKey(query: string): string {
+  return query
+    .normalize('NFKD')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, '');
+}
+
+function dedupeQueries(queries: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const query of queries) {
+    const key = queryDedupeKey(query);
+    if (!key) {
+      out.push(query);
+      continue;
+    }
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(query);
+  }
+  return out;
+}
+
 export const BaseDebridConfigSchema = z.object({
   services: BuiltinDebridServices,
   tmdbApiKey: z.string().optional(),
@@ -624,7 +647,45 @@ export abstract class BaseDebridAddon<T extends BaseDebridConfig> {
     } else {
       addQuery(titlePlaceholder);
     }
-    return queries;
+
+    const dedupedQueries = dedupeQueries(queries);
+    const useAllTitles =
+      options?.useAllTitles || options?.titleLanguages?.includes('all');
+    if (
+      !useAllTitles ||
+      !parsedId.episode ||
+      !metadata.absoluteEpisode ||
+      Number(metadata.absoluteEpisode) === Number(parsedId.episode)
+    ) {
+      return dedupedQueries;
+    }
+
+    const titleLimit = appConfig.builtins.scrape.titleLimit || 3;
+    const episodeTitles = new Set<string>();
+    if (metadata.primaryTitle) episodeTitles.add(metadata.primaryTitle);
+    for (const t of metadata.titlesWithLang?.slice(0, titleLimit) ?? []) {
+      episodeTitles.add(cleanTitle(t.title, t.language));
+    }
+    let selectedTitles = [...episodeTitles].filter(Boolean);
+    if (appConfig.builtins.scrape.latinQueriesOnly) {
+      const latin = selectedTitles.filter(isPredominantlyLatin);
+      if (latin.length > 0) selectedTitles = latin;
+    }
+
+    const episode = Number(parsedId.episode).toString().padStart(2, '0');
+    const extraQueries: string[] = [];
+    for (const title of selectedTitles) {
+      const query = `${title} ${episode}`;
+      if (!dedupedQueries.includes(query) && !extraQueries.includes(query)) {
+        extraQueries.push(query);
+      }
+    }
+
+    return dedupeQueries(
+      extraQueries.length
+        ? [...extraQueries, ...dedupedQueries]
+        : dedupedQueries
+    );
   }
 
   protected abstract _searchTorrents(parsedId: ParsedId): Promise<Torrent[]>;
