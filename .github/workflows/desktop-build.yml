@@ -639,8 +639,10 @@ jobs:
           gh release download "$RELEASE" -p 'aiostreams-desktop-linux-*.deb' -D debs
           x64=$(sha256sum debs/aiostreams-desktop-linux-x64.deb | cut -d' ' -f1)
           arm64=$(sha256sum debs/aiostreams-desktop-linux-arm64.deb | cut -d' ' -f1)
+          pkgver="${VERSION//-/_}"
           mkdir -p aiostreams-desktop-bin
-          sed -e "s/@VERSION@/$VERSION/" -e "s/@SHA256_X86_64@/$x64/" -e "s/@SHA256_AARCH64@/$arm64/" \
+          sed -e "s/@VERSION@/$VERSION/" -e "s/@PKGVER@/$pkgver/" -e "s/@RELEASE_TAG@/$RELEASE/" \
+            -e "s/@SHA256_X86_64@/$x64/" -e "s/@SHA256_AARCH64@/$arm64/" \
             packages/desktop/linux/aur/PKGBUILD >aiostreams-desktop-bin/PKGBUILD
           # makepkg also fetches the x64 .deb by the recipe's own URL and checks its sum.
           docker run --rm -v "$PWD/aiostreams-desktop-bin:/pkg" archlinux:latest bash -c '
