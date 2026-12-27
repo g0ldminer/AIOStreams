@@ -100,6 +100,9 @@ jobs:
       - name: Install dependencies
         if: steps.merge.outputs.changed == 'true'
         run: pnpm install --frozen-lockfile
+      - name: Build core
+        if: steps.merge.outputs.changed == 'true'
+        run: pnpm -F core build
       - name: Test core
         if: steps.merge.outputs.changed == 'true'
         run: pnpm -F core test

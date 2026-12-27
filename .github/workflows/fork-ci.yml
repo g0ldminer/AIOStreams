@@ -29,6 +29,8 @@ jobs:
           cache: pnpm
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
+      - name: Build core
+        run: pnpm -F core build
       - name: Test core
         run: pnpm -F core test
       - name: Test web
