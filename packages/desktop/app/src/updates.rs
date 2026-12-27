@@ -8,7 +8,7 @@ use velopack::locator::{LocationContext, auto_locate_app_manifest};
 use velopack::sources::HttpSource;
 use velopack::{UpdateCheck, UpdateInfo, UpdateManager, UpdateOptions};
 
-const RELEASES: &str = "https://github.com/Viren070/AIOStreams/releases/download";
+const RELEASES: &str = "https://github.com/g0ldminer/AIOStreams/releases/download";
 const RECHECK: Duration = Duration::from_secs(6 * 60 * 60);
 /// Velopack's names for the operating systems, which begin its channel names.
 const OS: &str = if cfg!(windows) {
@@ -26,7 +26,11 @@ const ARCH: &str = if cfg!(target_arch = "aarch64") {
 
 /// Each channel's feed lives on one release that every build of it replaces.
 fn feed(channel: UpdateChannel) -> String {
-    if let Ok(url) = std::env::var("AIOSTREAMS_UPDATE_FEED") {
+    feed_from(std::env::var("AIOSTREAMS_UPDATE_FEED").ok(), channel)
+}
+
+fn feed_from(override_url: Option<String>, channel: UpdateChannel) -> String {
+    if let Some(url) = override_url {
         return url;
     }
     match channel {
@@ -170,5 +174,33 @@ impl<E: Fn(Outbound)> State<E> {
     fn fail(&self, error: velopack::Error) {
         log::warn!("update failed: {error}");
         self.report("error", None, Some(error.to_string()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uses_the_fork_feed_by_default() {
+        assert_eq!(
+            feed_from(None, UpdateChannel::Stable),
+            "https://github.com/g0ldminer/AIOStreams/releases/download/desktop/"
+        );
+        assert_eq!(
+            feed_from(None, UpdateChannel::Nightly),
+            "https://github.com/g0ldminer/AIOStreams/releases/download/desktop-nightly/"
+        );
+    }
+
+    #[test]
+    fn allows_an_update_feed_override() {
+        assert_eq!(
+            feed_from(
+                Some("https://updates.example.test/feed/".into()),
+                UpdateChannel::Stable
+            ),
+            "https://updates.example.test/feed/"
+        );
     }
 }
