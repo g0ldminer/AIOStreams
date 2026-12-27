@@ -117,7 +117,7 @@ jobs:
             --target "$GITHUB_SHA" \
             --title "$SERVER_TAG" \
             --notes-file "$server_notes" \
-            --prerelease --latest=false
+            --latest
 
           desktop_notes=$(mktemp)
           {
