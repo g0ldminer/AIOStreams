@@ -1,0 +1,164 @@
+name: Fork Upstream Sync
+
+on:
+  schedule:
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Specific upstream stable tag to sync (optional)
+        required: false
+        type: string
+        default: ''
+  repository_dispatch:
+    types: [upstream-release]
+
+permissions:
+  actions: write
+  contents: write
+  issues: write
+
+concurrency:
+  group: fork-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Sync upstream release into integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      changed: ${{ steps.merge.outputs.changed }}
+      tag: ${{ steps.target.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: integration
+          fetch-depth: 0
+          token: ${{ github.token }}
+      - name: Configure git and upstream
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/Viren070/AIOStreams.git 2>/dev/null || true
+          git fetch upstream --tags --force
+      - name: Find upstream stable tag
+        id: target
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag || '' }}
+          PAYLOAD_TAG: ${{ github.event.client_payload.tag || '' }}
+        run: |
+          set -euo pipefail
+          tag="${INPUT_TAG:-$PAYLOAD_TAG}"
+          if [ -z "$tag" ]; then
+            tag=$(gh api "repos/Viren070/AIOStreams/releases?per_page=100" --jq '
+              [ .[]
+                | select(.draft == false and .prerelease == false)
+                | select(.tag_name | test("^(v|desktop-v)[0-9]+\\.[0-9]+\\.[0-9]+$"))
+              ]
+              | sort_by(.created_at)
+              | reverse
+              | .[0].tag_name')
+          fi
+          if ! printf '%s' "$tag" | grep -Eq '^(v|desktop-v)[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::Invalid or missing upstream stable tag: $tag"
+            exit 1
+          fi
+          if ! git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
+            git fetch upstream --tags --force
+          fi
+          if ! git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
+            echo "::error::Upstream tag not found: $tag"
+            exit 1
+          fi
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+      - name: Merge upstream tag
+        id: merge
+        env:
+          TAG: ${{ steps.target.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if git merge-base --is-ancestor "$TAG" HEAD; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "integration already contains $TAG"
+            exit 0
+          fi
+          if ! git merge --no-edit -m "chore: sync upstream ${TAG}" "$TAG"; then
+            git merge --abort || true
+            echo "::error::Failed to merge upstream ${TAG} into integration"
+            exit 1
+          fi
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+      - uses: pnpm/action-setup@v6
+        if: steps.merge.outputs.changed == 'true'
+      - uses: actions/setup-node@v7
+        if: steps.merge.outputs.changed == 'true'
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Install dependencies
+        if: steps.merge.outputs.changed == 'true'
+        run: pnpm install --frozen-lockfile
+      - name: Test core
+        if: steps.merge.outputs.changed == 'true'
+        run: pnpm -F core test
+      - name: Test web
+        if: steps.merge.outputs.changed == 'true'
+        run: pnpm -F @aiostreams/web test
+      - name: Typecheck web
+        if: steps.merge.outputs.changed == 'true'
+        run: pnpm -F @aiostreams/web typecheck
+      - name: Lint web
+        if: steps.merge.outputs.changed == 'true'
+        run: pnpm -F @aiostreams/web lint
+      - name: Build server and web
+        if: steps.merge.outputs.changed == 'true'
+        run: pnpm run build
+      - name: Install GTK 4 and WebKitGTK 6
+        if: steps.merge.outputs.changed == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtk-4-dev libwebkitgtk-6.0-dev
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.merge.outputs.changed == 'true'
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        if: steps.merge.outputs.changed == 'true'
+        with:
+          workspaces: packages/desktop
+      - name: Check Desktop
+        if: steps.merge.outputs.changed == 'true'
+        working-directory: packages/desktop
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+      - name: Push integration
+        if: steps.merge.outputs.changed == 'true'
+        run: git push origin HEAD:refs/heads/integration
+      - name: Update upstream mirror
+        run: git push origin +refs/remotes/upstream/main:refs/heads/main
+      - name: Trigger fork release
+        if: steps.merge.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.target.outputs.tag }}
+        run: gh workflow run fork-release.yml --repo "$GITHUB_REPOSITORY" --ref integration -f upstream_tag="$TAG"
+      - name: Report sync failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.target.outputs.tag }}
+        run: |
+          title="Fork sync failed"
+          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          body=$(printf 'Fork upstream sync failed.\n\n- Run: %s\n- Upstream tag: `%s`\n' "$run_url" "${TAG:-unknown}")
+          existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
+            --search "in:title \"${title}\"" --json number --jq '.[0].number // empty')
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+          fi

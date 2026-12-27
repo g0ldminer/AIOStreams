@@ -1,0 +1,156 @@
+name: Fork Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: Upstream stable tag that prompted this release
+        required: false
+        type: string
+        default: ''
+      fork_revision:
+        description: Fork revision N (optional; defaults to next available)
+        required: false
+        type: string
+        default: ''
+      platforms:
+        description: Desktop platforms to build
+        required: false
+        type: choice
+        options: [all, windows, macos, linux]
+        default: all
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  prepare:
+    name: Compute versions and create releases
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      server_tag: ${{ steps.version.outputs.server_tag }}
+      desktop_version: ${{ steps.version.outputs.desktop_version }}
+      desktop_tag: ${{ steps.version.outputs.desktop_tag }}
+      image: ${{ steps.version.outputs.image }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Compute fork versions
+        id: version
+        env:
+          FORK_REVISION: ${{ inputs.fork_revision }}
+          UPSTREAM_TAG: ${{ inputs.upstream_tag }}
+        run: |
+          set -euo pipefail
+          server_base=$(jq -r '."."' .release-please-manifest.json)
+          desktop_base=$(jq -r '."packages/desktop"' .release-please-manifest.json)
+          if ! [[ "$server_base" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Invalid server base version: $server_base"
+            exit 1
+          fi
+          if ! [[ "$desktop_base" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Invalid desktop base version: $desktop_base"
+            exit 1
+          fi
+
+          if [ -n "$FORK_REVISION" ]; then
+            if ! [[ "$FORK_REVISION" =~ ^[0-9]+$ ]] || [ "$FORK_REVISION" -lt 1 ]; then
+              echo "::error::Invalid fork revision: $FORK_REVISION"
+              exit 1
+            fi
+            revision="$FORK_REVISION"
+          else
+            git fetch --tags --force origin
+            last=$(git tag -l '*-fork.*' | sed -nE 's/.*-fork\.([0-9]+)$/\1/p' | sort -n | tail -1 || true)
+            revision=$(( ${last:-0} + 1 ))
+          fi
+
+          desktop_version=$(node -e '
+            const parts = process.argv[1].split(".").map(Number);
+            process.stdout.write(`${parts[0]}.${parts[1]}.${parts[2] + 1}-fork.${process.argv[2]}`);
+          ' "$desktop_base" "$revision")
+          server_tag="v${server_base}-fork.${revision}"
+          desktop_tag="desktop-v${desktop_version}"
+          owner=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          image="ghcr.io/${owner}/aiostreams:${server_tag}"
+
+          if git rev-parse -q --verify "refs/tags/${server_tag}" >/dev/null; then
+            echo "::error::Tag already exists: ${server_tag}"
+            exit 1
+          fi
+          if git rev-parse -q --verify "refs/tags/${desktop_tag}" >/dev/null; then
+            echo "::error::Tag already exists: ${desktop_tag}"
+            exit 1
+          fi
+
+          echo "server_tag=${server_tag}" >> "$GITHUB_OUTPUT"
+          echo "desktop_version=${desktop_version}" >> "$GITHUB_OUTPUT"
+          echo "desktop_tag=${desktop_tag}" >> "$GITHUB_OUTPUT"
+          echo "image=${image}" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Fork release versions"
+            echo "- Server image: \`${image}\`"
+            echo "- Desktop tag: \`${desktop_tag}\`"
+            echo "- Upstream tag: \`${UPSTREAM_TAG:-unknown}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Create versioned releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SERVER_TAG: ${{ steps.version.outputs.server_tag }}
+          DESKTOP_VERSION: ${{ steps.version.outputs.desktop_version }}
+          DESKTOP_TAG: ${{ steps.version.outputs.desktop_tag }}
+          IMAGE: ${{ steps.version.outputs.image }}
+          UPSTREAM_TAG: ${{ inputs.upstream_tag }}
+        run: |
+          set -euo pipefail
+          server_notes=$(mktemp)
+          {
+            echo "Fork server release \`${SERVER_TAG}\`."
+            echo
+            echo "- Image: \`${IMAGE}\`"
+            echo "- Upstream tag: \`${UPSTREAM_TAG:-unknown}\`"
+          } > "$server_notes"
+          gh release create "$SERVER_TAG" \
+            --target "$GITHUB_SHA" \
+            --title "$SERVER_TAG" \
+            --notes-file "$server_notes" \
+            --prerelease --latest=false
+
+          desktop_notes=$(mktemp)
+          {
+            echo "Fork Desktop release \`${DESKTOP_VERSION}\`."
+            echo
+            echo "- Feed: fork \`desktop\` release"
+            echo "- Upstream tag: \`${UPSTREAM_TAG:-unknown}\`"
+          } > "$desktop_notes"
+          gh release create "$DESKTOP_TAG" \
+            --target "$GITHUB_SHA" \
+            --title "Desktop ${DESKTOP_VERSION}" \
+            --notes-file "$desktop_notes" \
+            --prerelease --latest=false
+
+  docker:
+    name: Build and publish server image
+    needs: prepare
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/fork-docker.yml
+    with:
+      ref: ${{ github.sha }}
+      tag: ${{ needs.prepare.outputs.server_tag }}
+
+  desktop:
+    name: Build and publish Desktop
+    needs: prepare
+    permissions:
+      contents: write
+    uses: ./.github/workflows/desktop-build.yml
+    with:
+      version: ${{ needs.prepare.outputs.desktop_version }}
+      channel: stable
+      release: ${{ needs.prepare.outputs.desktop_tag }}
+      platforms: ${{ inputs.platforms || 'all' }}
