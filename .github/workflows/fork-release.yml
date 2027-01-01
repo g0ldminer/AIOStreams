@@ -24,6 +24,10 @@ permissions:
   contents: write
   packages: write
 
+concurrency:
+  group: fork-release
+  cancel-in-progress: false
+
 jobs:
   prepare:
     name: Compute versions and create releases

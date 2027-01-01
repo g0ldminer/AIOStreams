@@ -2,7 +2,7 @@ name: Fork Upstream Sync
 
 on:
   schedule:
-    - cron: '0 */6 * * *'
+    - cron: '23 * * * *'
   workflow_dispatch:
     inputs:
       tag:
@@ -41,7 +41,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git remote add upstream https://github.com/Viren070/AIOStreams.git 2>/dev/null || true
-          git fetch upstream --tags --force
+          git fetch --no-tags upstream "+refs/tags/v*:refs/tags/v*" "+refs/tags/desktop-v*:refs/tags/desktop-v*"
       - name: Find upstream stable tag
         id: target
         env:
@@ -66,7 +66,7 @@ jobs:
             exit 1
           fi
           if ! git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
-            git fetch upstream --tags --force
+            git fetch --no-tags upstream "+refs/tags/v*:refs/tags/v*" "+refs/tags/desktop-v*:refs/tags/desktop-v*"
           fi
           if ! git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
             echo "::error::Upstream tag not found: $tag"
@@ -141,12 +141,11 @@ jobs:
       - name: Push main
         if: steps.merge.outputs.changed == 'true'
         run: git push origin HEAD:refs/heads/main
-      - name: Trigger fork release
-        if: steps.merge.outputs.changed == 'true'
+      - name: Check release and retry failed jobs
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.target.outputs.tag }}
-        run: gh workflow run fork-release.yml --repo "$GITHUB_REPOSITORY" --ref main -f upstream_tag="$TAG"
+        run: python3 scripts/fork/release-check.py "$TAG"
       - name: Report sync failure
         if: failure()
         env:
