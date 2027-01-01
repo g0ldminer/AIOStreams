@@ -2,9 +2,9 @@ name: Fork CI
 
 on:
   pull_request:
-    branches: [integration]
+    branches: [main]
   push:
-    branches: [integration]
+    branches: [main]
   workflow_dispatch:
   workflow_call:
 

@@ -24,7 +24,7 @@ concurrency:
 
 jobs:
   sync:
-    name: Sync upstream release into integration
+    name: Sync upstream release into main
     runs-on: ubuntu-latest
     timeout-minutes: 45
     outputs:
@@ -33,7 +33,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: integration
+          ref: main
           fetch-depth: 0
           token: ${{ github.token }}
       - name: Configure git and upstream
@@ -81,12 +81,12 @@ jobs:
           set -euo pipefail
           if git merge-base --is-ancestor "$TAG" HEAD; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
-            echo "integration already contains $TAG"
+            echo "main already contains $TAG"
             exit 0
           fi
           if ! git merge --no-edit -m "chore: sync upstream ${TAG}" "$TAG"; then
             git merge --abort || true
-            echo "::error::Failed to merge upstream ${TAG} into integration"
+            echo "::error::Failed to merge upstream ${TAG} into main"
             exit 1
           fi
           echo "changed=true" >> "$GITHUB_OUTPUT"
@@ -138,17 +138,15 @@ jobs:
           cargo fmt --check
           cargo clippy --all-targets -- -D warnings
           cargo test
-      - name: Push integration
+      - name: Push main
         if: steps.merge.outputs.changed == 'true'
-        run: git push origin HEAD:refs/heads/integration
-      - name: Update upstream mirror
-        run: git push origin +refs/remotes/upstream/main:refs/heads/main
+        run: git push origin HEAD:refs/heads/main
       - name: Trigger fork release
         if: steps.merge.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.target.outputs.tag }}
-        run: gh workflow run fork-release.yml --repo "$GITHUB_REPOSITORY" --ref integration -f upstream_tag="$TAG"
+        run: gh workflow run fork-release.yml --repo "$GITHUB_REPOSITORY" --ref main -f upstream_tag="$TAG"
       - name: Report sync failure
         if: failure()
         env:
