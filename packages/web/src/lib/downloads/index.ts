@@ -43,6 +43,7 @@ export type {
   ReleaseCheckResult,
 } from './consistency';
 export { useDownloadFolder, useDownloadList, useDownloadSpeeds } from './store';
+export type { Speed } from './store';
 
 /** States the host owns once it has the files. */
 const HOSTED = new Set(['queued', 'downloading', 'paused', 'failed', 'done']);
